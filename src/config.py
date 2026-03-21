@@ -1,0 +1,46 @@
+"""環境変数・設定管理"""
+
+import os
+from pathlib import Path
+
+
+def get_data_dir() -> Path:
+    """データディレクトリ取得（DATA_DIR環境変数 or カレントディレクトリ）"""
+    if os.getenv("DATA_DIR"):
+        return Path(os.getenv("DATA_DIR"))
+    return Path(".")
+
+
+def get_api_key() -> str | None:
+    """MCP認証用APIキー"""
+    return os.getenv("MCP_API_KEY")
+
+
+def get_gemini_key() -> str | None:
+    """Gemini API キー"""
+    return os.getenv("GEMINI_API_KEY")
+
+
+def get_slack_webhook() -> str | None:
+    """Slack Webhook URL"""
+    return os.getenv("SLACK_WEBHOOK_URL")
+
+
+def get_summary_model() -> str:
+    """要約に使用するGeminiモデル"""
+    return os.getenv("SUMMARY_MODEL", "gemini-3-flash-preview")
+
+
+# カテゴリ定義
+CATEGORIES = [
+    "competitor_analysis",
+    "market_research",
+    "technology",
+    "business_model",
+    "management",
+    "product",
+    "ai_ml",
+    "fintech",
+    "reference",
+    "other",
+]
