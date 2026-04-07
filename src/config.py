@@ -31,6 +31,16 @@ def get_summary_model() -> str:
     return os.getenv("SUMMARY_MODEL", "gemini-3-flash-preview")
 
 
+def get_grok_api_key() -> str | None:
+    """Grok (xAI) API キー"""
+    return os.getenv("GROK_API_KEY")
+
+
+def get_grok_model() -> str:
+    """Grok抽出に使用するモデル"""
+    return os.getenv("GROK_MODEL", "grok-4-fast")
+
+
 # カテゴリ定義
 CATEGORIES = [
     "competitor_analysis",

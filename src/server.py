@@ -1,7 +1,7 @@
 """
 Article Clipper MCP Server
 
-どのデバイスからでもURLを渡して記事を保存・要約・検索するMCPサーバー。
+どのデバイスからでもURLを渡して記事・X投稿を保存・要約・検索するMCPサーバー。
 
 エンドポイント:
     /sse         MCP SSE（Claude Code用）
@@ -18,13 +18,21 @@ MCP Tools:
     list_clips    新着順一覧
     delete_clip   論理削除
 
+コンテンツ取得:
+    X投稿:   Grok x_search (primary) → oEmbed (fallback)
+    記事:    trafilatura (primary) → Grok web_search (fallback)
+    要約:    Gemini API
+
 環境変数:
     MCP_API_KEY       Bearer Token認証キー
     GEMINI_API_KEY    Gemini API キー（要約生成用）
-    SLACK_WEBHOOK_URL Slack通知用Webhook URL（Phase 2）
+    GROK_API_KEY      Grok (xAI) APIキー（X投稿取得・記事フォールバック）
+    GROK_MODEL        Grokモデル（デフォルト: grok-4-fast）
+    SLACK_WEBHOOK_URL Slack通知用Webhook URL
     DATA_DIR          SQLiteデータディレクトリ
 """
 
+import contextlib
 import json
 import logging
 import os
@@ -35,16 +43,21 @@ from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
+from starlette.middleware.cors import CORSMiddleware
 from starlette.routing import Mount, Route
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from .auth import BearerAuthMiddleware, HostHeaderMiddleware, get_api_key_from_env
-from .clipper import extract_article, summarize_article, generate_clip_id
+from .clipper import extract_article, extract_tweet, is_x_url, summarize_article, generate_clip_id
+from .slack_notify import send_to_slack
 from .config import (
     get_data_dir, get_api_key, get_gemini_key,
-    get_slack_webhook, get_summary_model, CATEGORIES,
+    get_slack_webhook, get_summary_model, get_grok_api_key, get_grok_model,
+    CATEGORIES,
 )
+from .grok_client import extract_x_post as grok_extract_x_post
+from .grok_client import extract_article_fallback as grok_extract_article
 from .db import ClipDB
 
 # ロガー設定
@@ -61,6 +74,9 @@ gemini_client = genai.Client(api_key=gemini_key) if gemini_key else None
 
 slack_webhook = get_slack_webhook()
 summary_model = get_summary_model()
+
+grok_api_key = get_grok_api_key()
+grok_model = get_grok_model()
 
 # MCP 設定
 transport_security = TransportSecuritySettings(
@@ -88,6 +104,8 @@ async def clip_url(
     memo: str | None = None,
     tags: list[str] | None = None,
     category: str | None = None,
+    content: str | None = None,
+    title: str | None = None,
 ) -> dict:
     """
     URLから記事を取得・要約・保存する。
@@ -97,6 +115,7 @@ async def clip_url(
         memo: ユーザーメモ（なぜ保存したか等）
         tags: タグリスト（例: ["ai", "agent"]）
         category: カテゴリ（technology, management, ai_ml 等）
+        content: 本文テキスト（直接渡す場合。X Article等URL取得不可時に使用）
 
     Returns:
         保存されたクリップの情報（id, title, summary, url, clipped_at）
@@ -116,16 +135,48 @@ async def clip_url(
             "message": "この記事は既にクリップ済みです",
         }
 
-    # 記事取得・本文抽出
-    article = extract_article(url)
+    # 本文取得の分岐
+    article = None
+
+    if content:
+        # ユーザーが本文を直接渡した場合（X Article、Chrome拡張等）
+        article = {
+            "title": title,
+            "author": None,
+            "date": None,
+            "site_name": None,
+            "content_md": content,
+            "language": None,
+        }
+    elif is_x_url(url):
+        # X (Twitter) ステータスURL → Grok x_search → oEmbed フォールバック
+        if grok_api_key:
+            article = await grok_extract_x_post(url, grok_api_key, grok_model)
+        if not article:
+            article = extract_tweet(url)
+    else:
+        # 通常の記事URL → trafilatura → Grok web_search フォールバック
+        article = extract_article(url)
+        if not article and grok_api_key:
+            logger.info(f"trafilatura failed, trying Grok fallback: {url}")
+            article = await grok_extract_article(url, grok_api_key, grok_model)
+
     if not article:
         return {"status": "error", "message": f"記事の取得に失敗しました: {url}"}
 
+    # クライアントから渡されたtitleを優先
+    if title and not article.get("title"):
+        article["title"] = title
+
     # LLM要約
     summary = None
-    if gemini_client and article["content_md"]:
+    content_md = article.get("content_md", "")
+    if content_md and len(content_md) < 500:
+        # 短いテキスト（ツイート等）はそのまま要約に
+        summary = content_md
+    elif gemini_client and content_md:
         summary = await summarize_article(
-            content=article["content_md"],
+            content=content_md,
             title=article["title"],
             language=article["language"],
             gemini_client=gemini_client,
@@ -133,8 +184,8 @@ async def clip_url(
         )
 
     # 要約なしフォールバック
-    if not summary and article["content_md"]:
-        summary = article["content_md"][:300] + "..."
+    if not summary and content_md:
+        summary = content_md[:300] + "..."
 
     # DB保存
     clip_id = generate_clip_id()
@@ -280,6 +331,8 @@ async def api_clip(request: Request):
         memo=body.get("memo"),
         tags=body.get("tags"),
         category=body.get("category"),
+        content=body.get("content"),
+        title=body.get("title"),
     )
 
     status_code = 200 if result["status"] in ("clipped", "already_exists") else 500
@@ -314,6 +367,132 @@ async def api_search(request: Request):
     return JSONResponse(content=result)
 
 
+async def api_resummarize(request: Request):
+    """POST /api/clips/{clip_id}/resummarize — 要約を再生成"""
+    clip_id = request.path_params["clip_id"]
+
+    clip = db.get_clip(clip_id)
+    if not clip:
+        return JSONResponse(status_code=404, content={"status": "not_found"})
+
+    if not gemini_client:
+        return JSONResponse(status_code=500, content={"status": "error", "message": "Gemini APIが設定されていません"})
+
+    content = clip.get("content_md", "")
+    if not content:
+        return JSONResponse(status_code=400, content={"status": "error", "message": "本文がありません"})
+
+    try:
+        new_summary = await summarize_article(
+            content=content,
+            title=clip.get("title"),
+            language=clip.get("language"),
+            gemini_client=gemini_client,
+            model=summary_model,
+        )
+        db.update_summary(clip_id, new_summary)
+        return JSONResponse(content={"status": "resummarized", "clip_id": clip_id, "summary": new_summary})
+    except Exception as e:
+        logger.error(f"Resummarize failed: {e}")
+        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+
+
+async def api_translate(request: Request):
+    """POST /api/clips/{clip_id}/translate — 記事を日本語翻訳"""
+    clip_id = request.path_params["clip_id"]
+
+    clip = db.get_clip(clip_id)
+    if not clip:
+        return JSONResponse(status_code=404, content={"status": "not_found", "message": f"クリップが見つかりません: {clip_id}"})
+
+    # 既に翻訳済みの場合はそのまま返す
+    if clip.get("content_md_ja"):
+        return JSONResponse(content={
+            "status": "already_translated",
+            "clip_id": clip_id,
+            "content_md_ja": clip["content_md_ja"],
+        })
+
+    if not gemini_client:
+        return JSONResponse(status_code=500, content={"status": "error", "message": "Gemini APIが設定されていません"})
+
+    content = clip.get("content_md", "")
+    if not content:
+        return JSONResponse(status_code=400, content={"status": "error", "message": "本文がありません"})
+
+    title = clip.get("title", "")
+
+    # Gemini APIで翻訳
+    prompt = f"""以下の英語の記事を日本語に翻訳してください。
+Markdown形式を維持したまま、自然で読みやすい日本語にしてください。
+見出し、リスト、リンク等のMarkdown構造はそのまま保持してください。
+
+タイトル: {title}
+
+---
+{content}
+---
+
+日本語訳:"""
+
+    try:
+        response = await gemini_client.aio.models.generate_content(
+            model=summary_model,
+            contents=prompt,
+        )
+        translated = response.text.strip()
+
+        # DB保存
+        db.save_translation(clip_id, translated)
+
+        return JSONResponse(content={
+            "status": "translated",
+            "clip_id": clip_id,
+            "content_md_ja": translated,
+        })
+    except Exception as e:
+        logger.error(f"Translation failed: {e}")
+        return JSONResponse(status_code=500, content={"status": "error", "message": f"翻訳に失敗しました: {str(e)}"})
+
+
+async def api_slack_send(request: Request):
+    """POST /api/slack/send — 記事の引用をSlackに投稿"""
+    try:
+        body = await request.json()
+    except json.JSONDecodeError:
+        return JSONResponse(status_code=400, content={"error": "Invalid JSON"})
+
+    clip_id = body.get("clip_id")
+    text = body.get("text", "")
+
+    if not clip_id:
+        return JSONResponse(status_code=400, content={"error": "clip_id is required"})
+    if not text:
+        return JSONResponse(status_code=400, content={"error": "text is required"})
+
+    if not slack_webhook:
+        return JSONResponse(status_code=500, content={"status": "error", "message": "SLACK_WEBHOOK_URL が設定されていません"})
+
+    clip = db.get_clip(clip_id)
+    if not clip:
+        return JSONResponse(status_code=404, content={"status": "not_found"})
+
+    title = clip.get("title") or "無題"
+    url = clip.get("url") or ""
+
+    success = await send_to_slack(
+        webhook_url=slack_webhook,
+        title=title,
+        url=url,
+        quote_text=text,
+    )
+
+    if success:
+        return JSONResponse(content={"status": "sent", "message": "Slackに送信しました"})
+    else:
+        return JSONResponse(status_code=500, content={"status": "error", "message": "Slack送信に失敗しました"})
+
+
 async def health_check(request: Request):
     """GET /health"""
     stats = db.get_stats()
@@ -328,16 +507,16 @@ async def health_check(request: Request):
 # ライフサイクルイベント
 # ========================================
 
-async def startup():
+@contextlib.asynccontextmanager
+async def lifespan(app):
     logger.info("Starting Article Clipper MCP Server...")
     logger.info(f"Data dir: {data_dir}")
     logger.info(f"Gemini: {'configured' if gemini_client else 'disabled (no API key)'}")
     logger.info(f"Summary model: {summary_model}")
+    logger.info(f"Grok: {'configured (' + grok_model + ')' if grok_api_key else 'disabled (no API key)'}")
     stats = db.get_stats()
     logger.info(f"Total clips: {stats['total_clips']}")
-
-
-async def shutdown():
+    yield
     logger.info("Shutting down Article Clipper MCP Server...")
 
 
@@ -350,6 +529,11 @@ auth_enabled = bool(api_key)
 
 inner_app = Starlette(
     middleware=[
+        Middleware(CORSMiddleware,
+                   allow_origins=["*"],
+                   allow_methods=["GET", "POST", "OPTIONS"],
+                   allow_headers=["Authorization", "Content-Type"],
+                   allow_credentials=False),
         Middleware(BearerAuthMiddleware, api_key=api_key, enabled=auth_enabled),
     ],
     routes=[
@@ -357,12 +541,14 @@ inner_app = Starlette(
         Route('/healthz', health_check),
         Route('/api/clip', api_clip, methods=['POST']),
         Route('/api/clips', api_list_clips),
+        Route('/api/slack/send', api_slack_send, methods=['POST']),
+        Route('/api/clips/{clip_id}/resummarize', api_resummarize, methods=['POST']),
+        Route('/api/clips/{clip_id}/translate', api_translate, methods=['POST']),
         Route('/api/clips/{clip_id:path}', api_get_clip),
         Route('/api/search', api_search),
         Mount('/', app=mcp.sse_app()),
     ],
-    on_startup=[startup],
-    on_shutdown=[shutdown],
+    lifespan=lifespan,
 )
 
 # HostHeaderMiddleware: Fly.ioでのDNS rebinding protection対応

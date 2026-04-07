@@ -1,8 +1,11 @@
 """記事クリッピングパイプライン: URL → 本文抽出 → 要約"""
 
+import html as html_module
 import logging
+import re
 from typing import Optional
 
+import httpx
 import trafilatura
 from nanoid import generate as nanoid
 
@@ -62,6 +65,65 @@ def extract_article(url: str) -> dict | None:
         return None
 
 
+def is_x_url(url: str) -> bool:
+    """X (Twitter) のステータスURLかどうか判定"""
+    return bool(re.match(r'https?://(x\.com|twitter\.com)/\w+/status/\d+', url))
+
+
+def extract_tweet(url: str) -> dict | None:
+    """
+    oEmbed APIでツイートテキストを取得する。
+
+    Returns:
+        extract_article() と同じdict形式。失敗時は None。
+    """
+    try:
+        # x.com → twitter.com に変換（oEmbed互換性）
+        oembed_url = url.replace("x.com/", "twitter.com/")
+        resp = httpx.get(
+            "https://publish.twitter.com/oembed",
+            params={"url": oembed_url},
+            timeout=15.0,
+        )
+        if resp.status_code != 200:
+            logger.warning(f"oEmbed failed ({resp.status_code}) for: {url}")
+            return None
+
+        data = resp.json()
+        html_content = data.get("html", "")
+
+        # <p> タグからテキスト抽出
+        texts = re.findall(r'<p[^>]*>(.*?)</p>', html_content, re.DOTALL)
+        content_parts = []
+        for t in texts:
+            clean = html_module.unescape(re.sub(r'<[^>]+>', '', t).strip())
+            if clean:
+                content_parts.append(clean)
+
+        if not content_parts:
+            logger.warning(f"No text extracted from oEmbed for: {url}")
+            return None
+
+        content_md = "\n\n".join(content_parts)
+        author_name = data.get("author_name", "")
+
+        result = {
+            "title": f"@{author_name} のポスト" if author_name else "X Post",
+            "author": author_name,
+            "date": None,
+            "site_name": "X (Twitter)",
+            "content_md": content_md,
+            "language": None,
+        }
+
+        logger.info(f"Extracted tweet by @{author_name} ({len(content_md)} chars)")
+        return result
+
+    except Exception as e:
+        logger.error(f"Error extracting tweet from {url}: {e}")
+        return None
+
+
 async def summarize_article(
     content: str,
     title: str | None,
@@ -81,8 +143,18 @@ async def summarize_article(
     max_chars = 15000
     trimmed = content[:max_chars]
 
-    prompt = f"""以下の記事を日本語で3〜5行に要約してください。
-要約には記事の主要な主張・データ・結論を含めてください。
+    prompt = f"""以下の記事を日本語で要約してください。
+
+フォーマット:
+- 1行目: 記事の核心を1文で（「〜という記事。」の形式）
+- 2行目以降: 主要ポイントを箇条書き（3〜6個、各1文で端的に）
+- 各箇条書きは「- 」で始める
+
+例:
+SaaSの評価倍率が30倍から10倍に急落した背景を分析した記事。
+- ARR成長率よりもフリーキャッシュフローが評価指標の主軸に移行
+- AIネイティブ企業が従来型SaaSのリプレースを加速
+- 顧客獲得コストの上昇で「効率的成長」が必須に
 
 タイトル: {title or '(不明)'}
 言語: {language or '(不明)'}

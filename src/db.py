@@ -41,6 +41,9 @@ class ClipDB:
                 is_deleted INTEGER DEFAULT 0
             );
 
+            -- 自動マイグレーション: content_md_ja カラム追加
+            -- ALTER TABLE は IF NOT EXISTS をサポートしないため try/except で対応
+
             CREATE INDEX IF NOT EXISTS idx_clips_clipped_at
                 ON clips(clipped_at DESC);
             CREATE INDEX IF NOT EXISTS idx_clips_category
@@ -48,6 +51,14 @@ class ClipDB:
             CREATE INDEX IF NOT EXISTS idx_clips_url
                 ON clips(url);
         """)
+
+        # content_md_ja カラムの自動マイグレーション
+        try:
+            conn.execute("ALTER TABLE clips ADD COLUMN content_md_ja TEXT")
+            conn.commit()
+            logger.info("Added content_md_ja column")
+        except sqlite3.OperationalError:
+            pass  # 既に存在
 
         # FTS5仮想テーブル（存在しない場合のみ作成）
         try:
@@ -154,6 +165,28 @@ class ClipDB:
             d["tags"] = json.loads(d.get("tags", "[]"))
             return d
         return None
+
+    def update_summary(self, clip_id: str, summary: str) -> bool:
+        """要約を更新"""
+        conn = self._connect()
+        cursor = conn.execute(
+            "UPDATE clips SET summary = ? WHERE id = ? AND is_deleted = 0",
+            (summary, clip_id)
+        )
+        conn.commit()
+        conn.close()
+        return cursor.rowcount > 0
+
+    def save_translation(self, clip_id: str, content_md_ja: str) -> bool:
+        """翻訳結果を保存"""
+        conn = self._connect()
+        cursor = conn.execute(
+            "UPDATE clips SET content_md_ja = ? WHERE id = ? AND is_deleted = 0",
+            (content_md_ja, clip_id)
+        )
+        conn.commit()
+        conn.close()
+        return cursor.rowcount > 0
 
     def list_clips(
         self,
