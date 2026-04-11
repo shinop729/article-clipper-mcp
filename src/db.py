@@ -125,6 +125,7 @@ class ClipDB:
                                    content_md, summary, memo, category, tags, language, clipped_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(url) DO UPDATE SET
+                    id = excluded.id,
                     title = COALESCE(excluded.title, title),
                     author = COALESCE(excluded.author, author),
                     content_md = COALESCE(excluded.content_md, content_md),
@@ -132,7 +133,9 @@ class ClipDB:
                     memo = COALESCE(excluded.memo, memo),
                     category = excluded.category,
                     tags = excluded.tags,
-                    language = excluded.language
+                    language = excluded.language,
+                    clipped_at = excluded.clipped_at,
+                    is_deleted = 0
             """, (clip_id, url, title, author, published_date, site_name,
                   content_md, summary, memo, category, tags_json, language, now))
             conn.commit()

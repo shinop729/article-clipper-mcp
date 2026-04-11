@@ -65,9 +65,38 @@ def extract_article(url: str) -> dict | None:
         return None
 
 
+# X status URLs can be either:
+#   https://x.com/<username>/status/<id>           — public tweet URL
+#   https://x.com/i/web/status/<id>                — canonical / app URL
+#   https://mobile.twitter.com/<username>/status/<id>
+# Allow one-or-more path segments before "status/<id>" so both forms match.
+_X_STATUS_RE = re.compile(
+    r'^https?://(?:mobile\.)?(?:x|twitter)\.com/(?:[^/]+/)+status/(\d+)',
+    re.IGNORECASE,
+)
+
+
 def is_x_url(url: str) -> bool:
     """X (Twitter) のステータスURLかどうか判定"""
-    return bool(re.match(r'https?://(x\.com|twitter\.com)/\w+/status/\d+', url))
+    return bool(_X_STATUS_RE.match(url))
+
+
+def normalize_x_url(url: str) -> str:
+    """
+    X投稿URLを正規化する。
+
+    x.com / twitter.com / mobile.twitter.com の表記揺れを統一し、
+    クエリパラメータ・フラグメント・末尾スラッシュを除去する。
+
+    status ID ベースで同一投稿を判定できるよう `https://x.com/i/web/status/{id}`
+    形式に寄せる。X投稿URLでない場合は入力をそのまま返す。
+    """
+    if not url:
+        return url
+    m = _X_STATUS_RE.match(url)
+    if not m:
+        return url
+    return f"https://x.com/i/web/status/{m.group(1)}"
 
 
 def extract_tweet(url: str) -> dict | None:

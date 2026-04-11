@@ -49,7 +49,14 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from .auth import BearerAuthMiddleware, HostHeaderMiddleware, get_api_key_from_env
-from .clipper import extract_article, extract_tweet, is_x_url, summarize_article, generate_clip_id
+from .clipper import (
+    extract_article,
+    extract_tweet,
+    is_x_url,
+    normalize_x_url,
+    summarize_article,
+    generate_clip_id,
+)
 from .slack_notify import send_to_slack
 from .config import (
     get_data_dir, get_api_key, get_gemini_key,
@@ -106,6 +113,7 @@ async def clip_url(
     category: str | None = None,
     content: str | None = None,
     title: str | None = None,
+    summary: str | None = None,
 ) -> dict:
     """
     URLから記事を取得・要約・保存する。
@@ -116,10 +124,16 @@ async def clip_url(
         tags: タグリスト（例: ["ai", "agent"]）
         category: カテゴリ（technology, management, ai_ml 等）
         content: 本文テキスト（直接渡す場合。X Article等URL取得不可時に使用）
+        title: クライアント指定のタイトル（抽出側が取得できない場合のフォールバック）
+        summary: クライアント指定の要約（指定時はGemini要約をスキップして保存）
 
     Returns:
         保存されたクリップの情報（id, title, summary, url, clipped_at）
     """
+    # X投稿URLを正規化（x.com/twitter.com/mobile.* の表記揺れと
+    # クエリパラメータを吸収してstatus IDで重複判定できるようにする）
+    url = normalize_x_url(url)
+
     # URL重複チェック
     existing = db.get_clip_by_url(url)
     if existing:
@@ -168,24 +182,27 @@ async def clip_url(
     if title and not article.get("title"):
         article["title"] = title
 
-    # LLM要約
-    summary = None
+    # 要約生成: client 指定があればそれを優先（Gemini 呼び出しスキップ）
     content_md = article.get("content_md", "")
-    if content_md and len(content_md) < 500:
+    if summary:
+        final_summary = summary
+    elif content_md and len(content_md) < 500:
         # 短いテキスト（ツイート等）はそのまま要約に
-        summary = content_md
+        final_summary = content_md
     elif gemini_client and content_md:
-        summary = await summarize_article(
+        final_summary = await summarize_article(
             content=content_md,
             title=article["title"],
             language=article["language"],
             gemini_client=gemini_client,
             model=summary_model,
         )
+    else:
+        final_summary = None
 
     # 要約なしフォールバック
-    if not summary and content_md:
-        summary = content_md[:300] + "..."
+    if not final_summary and content_md:
+        final_summary = content_md[:300] + "..."
 
     # DB保存
     clip_id = generate_clip_id()
@@ -197,7 +214,7 @@ async def clip_url(
         published_date=article["date"],
         site_name=article["site_name"],
         content_md=article["content_md"],
-        summary=summary,
+        summary=final_summary,
         memo=memo,
         category=category or "other",
         tags=tags,
@@ -209,7 +226,7 @@ async def clip_url(
         "clip": {
             "id": clip_id,
             "title": article["title"],
-            "summary": summary,
+            "summary": final_summary,
             "url": url,
             "category": category or "other",
             "clipped_at": clip.get("clipped_at"),
@@ -333,6 +350,7 @@ async def api_clip(request: Request):
         category=body.get("category"),
         content=body.get("content"),
         title=body.get("title"),
+        summary=body.get("summary"),
     )
 
     status_code = 200 if result["status"] in ("clipped", "already_exists") else 500
