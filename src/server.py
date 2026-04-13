@@ -130,9 +130,13 @@ async def _fetch_article(
         if grok_api_key:
             article = await grok_extract_x_post(url, grok_api_key, grok_model)
         if not article:
-            article = extract_tweet(url)
+            # extract_tweet は oEmbed への同期 HTTP 呼び出しを含むため、
+            # イベントループを塞がないようスレッドへ逃がす。
+            article = await asyncio.to_thread(extract_tweet, url)
     else:
-        article = extract_article(url)
+        # trafilatura/urllib3 は同期ブロッキング。async create_task で背景実行しても
+        # そのままではイベントループを占有して他リクエスト（202応答含む）を詰まらせる。
+        article = await asyncio.to_thread(extract_article, url)
         if not article and grok_api_key:
             logger.info(f"trafilatura failed, trying Grok fallback: {url}")
             article = await grok_extract_article(url, grok_api_key, grok_model)
