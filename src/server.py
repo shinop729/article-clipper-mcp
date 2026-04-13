@@ -32,6 +32,7 @@ MCP Tools:
     DATA_DIR          SQLiteデータディレクトリ
 """
 
+import asyncio
 import contextlib
 import json
 import logging
@@ -105,6 +106,109 @@ mcp = FastMCP(
 # MCP Tools
 # ========================================
 
+async def _fetch_article(
+    url: str,
+    content: str | None = None,
+    title: str | None = None,
+) -> dict | None:
+    """URLから記事本文を取得する（content指定時はそれを採用）。
+
+    同期・非同期両パスで共有するため、clip_url 本体から分離した。
+    """
+    if content:
+        return {
+            "title": title,
+            "author": None,
+            "date": None,
+            "site_name": None,
+            "content_md": content,
+            "language": None,
+        }
+
+    article = None
+    if is_x_url(url):
+        if grok_api_key:
+            article = await grok_extract_x_post(url, grok_api_key, grok_model)
+        if not article:
+            article = extract_tweet(url)
+    else:
+        article = extract_article(url)
+        if not article and grok_api_key:
+            logger.info(f"trafilatura failed, trying Grok fallback: {url}")
+            article = await grok_extract_article(url, grok_api_key, grok_model)
+
+    if article and title and not article.get("title"):
+        article["title"] = title
+    return article
+
+
+async def _generate_summary(
+    article: dict,
+    client_summary: str | None,
+) -> str | None:
+    """要約を生成する（client指定優先、短文はそのまま、長文はGemini、失敗時は冒頭フォールバック）。"""
+    content_md = article.get("content_md", "") or ""
+    if client_summary:
+        return client_summary
+    if content_md and len(content_md) < 500:
+        return content_md
+    if gemini_client and content_md:
+        try:
+            return await summarize_article(
+                content=content_md,
+                title=article.get("title"),
+                language=article.get("language"),
+                gemini_client=gemini_client,
+                model=summary_model,
+            )
+        except Exception as e:
+            logger.exception(f"summarize_article failed, using fallback: {e}")
+    if content_md:
+        return content_md[:300] + "..."
+    return None
+
+
+async def _process_clip_in_background(
+    clip_id: str,
+    url: str,
+    memo: str | None,
+    tags: list[str] | None,
+    category: str | None,
+    content: str | None,
+    title: str | None,
+    summary: str | None,
+) -> None:
+    """非同期ジョブ: fetch → summary → pending行を ready に更新。
+
+    例外は ready に遷移させず failed に倒す。ここで未捕捉の例外を外へ漏らさないこと
+    （create_task の戻り値は誰も await しない）。
+    """
+    try:
+        article = await _fetch_article(url, content, title)
+        if not article:
+            db.mark_clip_failed(clip_id, f"記事の取得に失敗しました: {url}")
+            return
+
+        final_summary = await _generate_summary(article, summary)
+
+        ok = db.update_clip_content(
+            clip_id=clip_id,
+            title=article.get("title"),
+            author=article.get("author"),
+            published_date=article.get("date"),
+            site_name=article.get("site_name"),
+            content_md=article.get("content_md"),
+            summary=final_summary,
+            language=article.get("language"),
+            category=category,
+        )
+        if not ok:
+            db.mark_clip_failed(clip_id, "update_clip_content affected 0 rows (clip missing?)")
+    except Exception as e:
+        logger.exception(f"background clip job failed for {clip_id}")
+        db.mark_clip_failed(clip_id, f"{type(e).__name__}: {e}")
+
+
 @mcp.tool()
 async def clip_url(
     url: str,
@@ -149,60 +253,11 @@ async def clip_url(
             "message": "この記事は既にクリップ済みです",
         }
 
-    # 本文取得の分岐
-    article = None
-
-    if content:
-        # ユーザーが本文を直接渡した場合（X Article、Chrome拡張等）
-        article = {
-            "title": title,
-            "author": None,
-            "date": None,
-            "site_name": None,
-            "content_md": content,
-            "language": None,
-        }
-    elif is_x_url(url):
-        # X (Twitter) ステータスURL → Grok x_search → oEmbed フォールバック
-        if grok_api_key:
-            article = await grok_extract_x_post(url, grok_api_key, grok_model)
-        if not article:
-            article = extract_tweet(url)
-    else:
-        # 通常の記事URL → trafilatura → Grok web_search フォールバック
-        article = extract_article(url)
-        if not article and grok_api_key:
-            logger.info(f"trafilatura failed, trying Grok fallback: {url}")
-            article = await grok_extract_article(url, grok_api_key, grok_model)
-
+    article = await _fetch_article(url, content, title)
     if not article:
         return {"status": "error", "message": f"記事の取得に失敗しました: {url}"}
 
-    # クライアントから渡されたtitleを優先
-    if title and not article.get("title"):
-        article["title"] = title
-
-    # 要約生成: client 指定があればそれを優先（Gemini 呼び出しスキップ）
-    content_md = article.get("content_md", "")
-    if summary:
-        final_summary = summary
-    elif content_md and len(content_md) < 500:
-        # 短いテキスト（ツイート等）はそのまま要約に
-        final_summary = content_md
-    elif gemini_client and content_md:
-        final_summary = await summarize_article(
-            content=content_md,
-            title=article["title"],
-            language=article["language"],
-            gemini_client=gemini_client,
-            model=summary_model,
-        )
-    else:
-        final_summary = None
-
-    # 要約なしフォールバック
-    if not final_summary and content_md:
-        final_summary = content_md[:300] + "..."
+    final_summary = await _generate_summary(article, summary)
 
     # DB保存
     clip_id = generate_clip_id()
@@ -221,10 +276,12 @@ async def clip_url(
         language=article["language"],
     )
 
+    # save_clip は URL競合時に既存idを返すため、それを使う
+    effective_id = clip.get("id", clip_id)
     return {
         "status": "clipped",
         "clip": {
-            "id": clip_id,
+            "id": effective_id,
             "title": article["title"],
             "summary": final_summary,
             "url": url,
@@ -333,7 +390,12 @@ def delete_clip(clip_id: str) -> dict:
 # ========================================
 
 async def api_clip(request: Request):
-    """POST /api/clip — 記事をクリップ"""
+    """POST /api/clip — 記事をクリップ
+
+    既定は従来通り同期処理（iOS本体・Chrome拡張・MCP互換）。
+    `Prefer: respond-async` ヘッダが付いた場合のみ202 Acceptedを返し、
+    fetch+要約は背景タスクで処理する（Share Extension 用の低レイテンシパス）。
+    """
     try:
         body = await request.json()
     except json.JSONDecodeError:
@@ -343,18 +405,76 @@ async def api_clip(request: Request):
     if not url:
         return JSONResponse(status_code=400, content={"error": "url is required"})
 
-    result = await clip_url(
-        url=url,
-        memo=body.get("memo"),
-        tags=body.get("tags"),
-        category=body.get("category"),
-        content=body.get("content"),
-        title=body.get("title"),
-        summary=body.get("summary"),
-    )
+    prefer = request.headers.get("prefer", "")
+    is_async = "respond-async" in prefer.lower()
 
-    status_code = 200 if result["status"] in ("clipped", "already_exists") else 500
-    return JSONResponse(status_code=status_code, content=result)
+    if not is_async:
+        # 従来同期パス
+        result = await clip_url(
+            url=url,
+            memo=body.get("memo"),
+            tags=body.get("tags"),
+            category=body.get("category"),
+            content=body.get("content"),
+            title=body.get("title"),
+            summary=body.get("summary"),
+        )
+        status_code = 200 if result["status"] in ("clipped", "already_exists") else 500
+        return JSONResponse(status_code=status_code, content=result)
+
+    # 非同期パス（Share Extension 用）
+    normalized_url = normalize_x_url(url)
+
+    existing = db.get_clip_by_url(normalized_url)
+    if existing:
+        return JSONResponse(content={
+            "status": "already_exists",
+            "clip": {
+                "id": existing["id"],
+                "title": existing["title"],
+                "summary": existing["summary"],
+                "url": existing["url"],
+                "clipped_at": existing["clipped_at"],
+                "processing_status": existing.get("processing_status", "ready"),
+            },
+            "message": "この記事は既にクリップ済みです",
+        })
+
+    clip_id = generate_clip_id()
+    stored = db.save_clip_pending(
+        clip_id=clip_id,
+        url=normalized_url,
+        title=body.get("title"),
+        memo=body.get("memo"),
+        category=body.get("category") or "other",
+        tags=body.get("tags"),
+    )
+    effective_id = stored.get("id", clip_id)
+
+    # 自分が挿入した新規行の場合のみワーカーを起動する。
+    # URL競合で既存行が返ってきた場合（別リクエストが先行中）、
+    # あるいは既に ready/failed の行ならワーカーを二重起動しない。
+    inserted_new = (effective_id == clip_id) and stored.get("processing_status") == "pending"
+    if inserted_new:
+        asyncio.create_task(_process_clip_in_background(
+            clip_id=effective_id,
+            url=normalized_url,
+            memo=body.get("memo"),
+            tags=body.get("tags"),
+            category=body.get("category"),
+            content=body.get("content"),
+            title=body.get("title"),
+            summary=body.get("summary"),
+        ))
+
+    return JSONResponse(status_code=202, content={
+        "status": "accepted",
+        "clip": {
+            "id": effective_id,
+            "url": normalized_url,
+            "processing_status": stored.get("processing_status", "pending"),
+        },
+    })
 
 
 async def api_list_clips(request: Request):
@@ -367,11 +487,18 @@ async def api_list_clips(request: Request):
 
 
 async def api_get_clip(request: Request):
-    """GET /api/clips/{clip_id} — クリップ詳細"""
+    """GET /api/clips/{clip_id} — クリップ詳細
+
+    `processing_error` は内部ログ専用のため公開レスポンスから除去する。
+    """
     clip_id = request.path_params["clip_id"]
     result = get_clip(clip_id)
     if result.get("status") == "not_found":
         return JSONResponse(status_code=404, content=result)
+    clip = result.get("clip")
+    if isinstance(clip, dict):
+        clip.pop("processing_error", None)
+        clip.pop("pending_since", None)
     return JSONResponse(content=result)
 
 
@@ -534,6 +661,12 @@ async def lifespan(app):
     logger.info(f"Grok: {'configured (' + grok_model + ')' if grok_api_key else 'disabled (no API key)'}")
     stats = db.get_stats()
     logger.info(f"Total clips: {stats['total_clips']}")
+    # 起動時: 再起動/デプロイで取り残された pending を全て failed に倒す
+    # （asyncio.create_task のジョブは旧プロセスと一緒に消滅しているため、TTLなしで一掃）
+    try:
+        db.expire_stale_pending(timeout_minutes=0)
+    except Exception:
+        logger.exception("expire_stale_pending on startup failed")
     yield
     logger.info("Shutting down Article Clipper MCP Server...")
 

@@ -3,7 +3,7 @@
 import json
 import sqlite3
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -60,6 +60,19 @@ class ClipDB:
         except sqlite3.OperationalError:
             pass  # 既に存在
 
+        # processing_status / processing_error / pending_since 自動マイグレーション
+        for ddl, name in [
+            ("ALTER TABLE clips ADD COLUMN processing_status TEXT NOT NULL DEFAULT 'ready'", "processing_status"),
+            ("ALTER TABLE clips ADD COLUMN processing_error TEXT", "processing_error"),
+            ("ALTER TABLE clips ADD COLUMN pending_since TEXT", "pending_since"),
+        ]:
+            try:
+                conn.execute(ddl)
+                conn.commit()
+                logger.info(f"Added {name} column")
+            except sqlite3.OperationalError:
+                pass  # 既に存在
+
         # FTS5仮想テーブル（存在しない場合のみ作成）
         try:
             conn.execute("""
@@ -114,7 +127,11 @@ class ClipDB:
         tags: list[str] | None = None,
         language: str | None = None,
     ) -> dict:
-        """クリップを保存（URL重複時はUPDATE）"""
+        """クリップを保存（URL重複時はUPDATE、ただし既存idを尊重）
+
+        URL一意制約で競合した場合、既存行の `id` は書き換えない（`clip_id`不変性を保証）。
+        発行済み clip_id を返却して呼び出し元の期待を守るため、挿入後に URL から実 ID を引き直す。
+        """
         now = datetime.now(timezone.utc).isoformat()
         tags_json = json.dumps(tags or [], ensure_ascii=False)
 
@@ -122,10 +139,10 @@ class ClipDB:
         try:
             conn.execute("""
                 INSERT INTO clips (id, url, title, author, published_date, site_name,
-                                   content_md, summary, memo, category, tags, language, clipped_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                   content_md, summary, memo, category, tags, language, clipped_at,
+                                   processing_status)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ready')
                 ON CONFLICT(url) DO UPDATE SET
-                    id = excluded.id,
                     title = COALESCE(excluded.title, title),
                     author = COALESCE(excluded.author, author),
                     content_md = COALESCE(excluded.content_md, content_md),
@@ -135,11 +152,128 @@ class ClipDB:
                     tags = excluded.tags,
                     language = excluded.language,
                     clipped_at = excluded.clipped_at,
-                    is_deleted = 0
+                    is_deleted = 0,
+                    processing_status = 'ready',
+                    processing_error = NULL,
+                    pending_since = NULL
             """, (clip_id, url, title, author, published_date, site_name,
                   content_md, summary, memo, category, tags_json, language, now))
             conn.commit()
-            return self.get_clip(clip_id) or {"id": clip_id, "url": url}
+            existing = self.get_clip_by_url(url)
+            if existing:
+                return existing
+            return {"id": clip_id, "url": url}
+        finally:
+            conn.close()
+
+    def save_clip_pending(
+        self,
+        clip_id: str,
+        url: str,
+        title: str | None = None,
+        memo: str | None = None,
+        category: str = "other",
+        tags: list[str] | None = None,
+    ) -> dict:
+        """pendingレコードを先に作成（非同期ジョブ用）
+
+        競合時は既存行をそのまま返す（id不変）。呼び出し元は戻り値の id を使うこと。
+        """
+        now = datetime.now(timezone.utc).isoformat()
+        tags_json = json.dumps(tags or [], ensure_ascii=False)
+
+        conn = self._connect()
+        try:
+            conn.execute("""
+                INSERT OR IGNORE INTO clips
+                    (id, url, title, memo, category, tags, clipped_at,
+                     processing_status, pending_since)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+            """, (clip_id, url, title, memo, category, tags_json, now, now))
+            conn.commit()
+            existing = self.get_clip_by_url(url)
+            if existing:
+                return existing
+            return {"id": clip_id, "url": url, "processing_status": "pending"}
+        finally:
+            conn.close()
+
+    def update_clip_content(
+        self,
+        clip_id: str,
+        title: str | None = None,
+        author: str | None = None,
+        published_date: str | None = None,
+        site_name: str | None = None,
+        content_md: str | None = None,
+        summary: str | None = None,
+        language: str | None = None,
+        category: str | None = None,
+    ) -> bool:
+        """pending中のクリップを完成させ、processing_status=ready に遷移"""
+        conn = self._connect()
+        try:
+            sets = [
+                "title = COALESCE(?, title)",
+                "author = COALESCE(?, author)",
+                "published_date = COALESCE(?, published_date)",
+                "site_name = COALESCE(?, site_name)",
+                "content_md = COALESCE(?, content_md)",
+                "summary = COALESCE(?, summary)",
+                "language = COALESCE(?, language)",
+                "category = COALESCE(?, category)",
+                "processing_status = 'ready'",
+                "processing_error = NULL",
+                "pending_since = NULL",
+            ]
+            params = [title, author, published_date, site_name,
+                      content_md, summary, language, category, clip_id]
+            cursor = conn.execute(
+                f"UPDATE clips SET {', '.join(sets)} WHERE id = ? AND is_deleted = 0",
+                params,
+            )
+            conn.commit()
+            return cursor.rowcount > 0
+        finally:
+            conn.close()
+
+    def mark_clip_failed(self, clip_id: str, error: str) -> bool:
+        """processing_status を failed に遷移し、内部エラーを保存（API公開はしない）"""
+        conn = self._connect()
+        try:
+            cursor = conn.execute(
+                """UPDATE clips
+                   SET processing_status = 'failed',
+                       processing_error = ?,
+                       pending_since = NULL
+                   WHERE id = ? AND is_deleted = 0""",
+                (error[:2000] if error else error, clip_id),
+            )
+            conn.commit()
+            return cursor.rowcount > 0
+        finally:
+            conn.close()
+
+    def expire_stale_pending(self, timeout_minutes: int = 5) -> int:
+        """TTLを超過した pending を failed に倒す（起動時リカバリ用）"""
+        cutoff = (datetime.now(timezone.utc) - timedelta(minutes=timeout_minutes)).isoformat()
+        conn = self._connect()
+        try:
+            cursor = conn.execute(
+                """UPDATE clips
+                   SET processing_status = 'failed',
+                       processing_error = 'stale pending (server restart or crash)',
+                       pending_since = NULL
+                   WHERE processing_status = 'pending'
+                     AND pending_since IS NOT NULL
+                     AND pending_since < ?""",
+                (cutoff,),
+            )
+            conn.commit()
+            count = cursor.rowcount
+            if count > 0:
+                logger.warning(f"Expired {count} stale pending clip(s) to failed")
+            return count
         finally:
             conn.close()
 
@@ -199,7 +333,7 @@ class ClipDB:
     ) -> list[dict]:
         """クリップ一覧（新着順）"""
         conn = self._connect()
-        query = "SELECT id, url, title, summary, category, tags, clipped_at FROM clips WHERE is_deleted = 0"
+        query = "SELECT id, url, title, summary, category, tags, clipped_at, processing_status FROM clips WHERE is_deleted = 0"
         params: list = []
 
         if category:
@@ -227,7 +361,7 @@ class ClipDB:
         try:
             rows = conn.execute("""
                 SELECT c.id, c.url, c.title, c.summary, c.category, c.tags, c.clipped_at,
-                       rank
+                       c.processing_status, rank
                 FROM clips_fts f
                 JOIN clips c ON c.rowid = f.rowid
                 WHERE clips_fts MATCH ? AND c.is_deleted = 0
@@ -238,7 +372,8 @@ class ClipDB:
             logger.warning(f"FTS5 search failed, falling back to LIKE: {e}")
             like_query = f"%{query}%"
             rows = conn.execute("""
-                SELECT id, url, title, summary, category, tags, clipped_at, 0 as rank
+                SELECT id, url, title, summary, category, tags, clipped_at,
+                       processing_status, 0 as rank
                 FROM clips
                 WHERE is_deleted = 0
                     AND (title LIKE ? OR summary LIKE ? OR content_md LIKE ?)
