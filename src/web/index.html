@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Article Clipper</title>
+<link rel="stylesheet" href="styles.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E📎%3C/text%3E%3C/svg%3E">
+<script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"
+        integrity="sha384-/TQbtLCAerC3jgaim+N78RZSDYV7ryeoBCVqTuzRrFec2akfBkHS7ACQ3PQhvMVi"
+        crossorigin="anonymous"></script>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="topbar-left">
+    <h1>📎 Article Clipper</h1>
+  </div>
+  <div class="topbar-center">
+    <input type="search" id="search-input" placeholder="タイトル・本文・タグを検索…" autocomplete="off">
+    <select id="category-filter">
+      <option value="">すべてのカテゴリ</option>
+    </select>
+  </div>
+  <div class="topbar-right">
+    <button id="new-clip-btn" class="primary">+ 新規クリップ</button>
+    <button id="settings-btn" title="設定">⚙️</button>
+  </div>
+</header>
+
+<main class="layout">
+  <aside class="sidebar">
+    <div class="sidebar-header">
+      <span id="list-count"></span>
+      <button id="refresh-btn" title="更新">🔄</button>
+    </div>
+    <ul id="clip-list"></ul>
+    <div id="list-status" class="status"></div>
+  </aside>
+
+  <section class="detail" id="detail-pane">
+    <div class="placeholder">
+      <p>左の一覧からクリップを選択してください。</p>
+    </div>
+  </section>
+</main>
+
+<!-- API Keyモーダル -->
+<div class="modal-backdrop" id="apikey-modal" hidden>
+  <div class="modal">
+    <h2>APIキーを入力</h2>
+    <p>Article Clipper MCPサーバに接続するためのAPIキー（<code>MCP_API_KEY</code>）を入力してください。ブラウザのlocalStorageに保存されます。</p>
+    <input type="password" id="apikey-input" placeholder="Bearer token" autocomplete="off">
+    <div class="modal-actions">
+      <button id="apikey-save" class="primary">保存して接続</button>
+    </div>
+    <p class="hint" id="apikey-error" hidden></p>
+  </div>
+</div>
+
+<!-- 新規クリップモーダル -->
+<div class="modal-backdrop" id="newclip-modal" hidden>
+  <div class="modal">
+    <h2>新規クリップ</h2>
+    <label>URL
+      <input type="url" id="newclip-url" placeholder="https://example.com/article" required>
+    </label>
+    <label>メモ（任意）
+      <textarea id="newclip-memo" rows="2"></textarea>
+    </label>
+    <label>カテゴリ
+      <select id="newclip-category"></select>
+    </label>
+    <div class="modal-actions">
+      <button id="newclip-cancel">キャンセル</button>
+      <button id="newclip-submit" class="primary">クリップ</button>
+    </div>
+    <p class="hint" id="newclip-status" hidden></p>
+  </div>
+</div>
+
+<!-- 設定モーダル -->
+<div class="modal-backdrop" id="settings-modal" hidden>
+  <div class="modal">
+    <h2>設定</h2>
+    <label>サーバーURL
+      <input type="text" id="settings-server" readonly>
+    </label>
+    <label>APIキー
+      <input type="password" id="settings-apikey" placeholder="新しいAPIキー">
+    </label>
+    <div class="modal-actions">
+      <button id="settings-close">閉じる</button>
+      <button id="settings-save" class="primary">APIキーを更新</button>
+    </div>
+  </div>
+</div>
+
+<script src="app.js" defer></script>
+</body>
+</html>

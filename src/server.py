@@ -37,6 +37,7 @@ import contextlib
 import json
 import logging
 import os
+from pathlib import Path
 from typing import Optional
 
 from google import genai
@@ -48,6 +49,7 @@ from starlette.middleware.cors import CORSMiddleware
 from starlette.routing import Mount, Route
 from starlette.requests import Request
 from starlette.responses import JSONResponse
+from starlette.staticfiles import StaticFiles
 
 from .auth import BearerAuthMiddleware, HostHeaderMiddleware, get_api_key_from_env
 from .clipper import (
@@ -682,6 +684,8 @@ async def lifespan(app):
 api_key = get_api_key()
 auth_enabled = bool(api_key)
 
+web_dir = Path(__file__).parent / "web"
+
 inner_app = Starlette(
     middleware=[
         Middleware(CORSMiddleware,
@@ -701,6 +705,7 @@ inner_app = Starlette(
         Route('/api/clips/{clip_id}/translate', api_translate, methods=['POST']),
         Route('/api/clips/{clip_id:path}', api_get_clip),
         Route('/api/search', api_search),
+        Mount('/web', app=StaticFiles(directory=str(web_dir), html=True), name='web'),
         Mount('/', app=mcp.sse_app()),
     ],
     lifespan=lifespan,

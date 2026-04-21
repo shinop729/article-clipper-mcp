@@ -56,6 +56,7 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
     """
 
     EXEMPT_PATHS = {"/health", "/healthz"}
+    EXEMPT_PREFIXES = ("/web/", "/web")
 
     def __init__(self, app, api_key: Optional[str] = None, enabled: bool = True):
         super().__init__(app)
@@ -66,7 +67,10 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
         if not self.enabled:
             return await call_next(request)
 
-        if request.url.path in self.EXEMPT_PATHS:
+        path = request.url.path
+        if path in self.EXEMPT_PATHS:
+            return await call_next(request)
+        if path == "/web" or path.startswith("/web/"):
             return await call_next(request)
 
         auth_header = request.headers.get("Authorization")
