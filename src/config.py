@@ -26,6 +26,19 @@ def get_slack_webhook() -> str | None:
     return os.getenv("SLACK_WEBHOOK_URL")
 
 
+def get_x_request_webhook() -> str | None:
+    """DiscordのArticle SourcesチャンネルへのWebhook URL（X投稿の生成依頼用）
+
+    knowledge-hub の x-article-source ジョブがこのチャンネルを2分間隔で読み、
+    `clip:<id> <url>` を見つけると当該クリップの本文からX投稿を生成する。
+
+    **knowledge-hub 側の通知用Webhookとは別のものを作ること。** 向こうは
+    `ARTICLE_SOURCE_WEBHOOK_IDS` にIDを列挙したWebhookだけを人間の投稿として扱う
+    （自分の通知を読み直す無限ループを避けるため）。
+    """
+    return os.getenv("DISCORD_ARTICLE_SOURCE_WEBHOOK_URL")
+
+
 def get_summary_model() -> str:
     """要約に使用するGeminiモデル"""
     return os.getenv("SUMMARY_MODEL", "gemini-3-flash-preview")

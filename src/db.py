@@ -61,10 +61,12 @@ class ClipDB:
             pass  # 既に存在
 
         # processing_status / processing_error / pending_since 自動マイグレーション
+        # x_requested_at: X投稿の生成依頼をDiscordへ送った時刻（連打の抑止に使う）
         for ddl, name in [
             ("ALTER TABLE clips ADD COLUMN processing_status TEXT NOT NULL DEFAULT 'ready'", "processing_status"),
             ("ALTER TABLE clips ADD COLUMN processing_error TEXT", "processing_error"),
             ("ALTER TABLE clips ADD COLUMN pending_since TEXT", "pending_since"),
+            ("ALTER TABLE clips ADD COLUMN x_requested_at TEXT", "x_requested_at"),
         ]:
             try:
                 conn.execute(ddl)
@@ -320,6 +322,17 @@ class ClipDB:
         cursor = conn.execute(
             "UPDATE clips SET content_md_ja = ? WHERE id = ? AND is_deleted = 0",
             (content_md_ja, clip_id)
+        )
+        conn.commit()
+        conn.close()
+        return cursor.rowcount > 0
+
+    def mark_x_requested(self, clip_id: str) -> bool:
+        """X投稿の生成依頼を送った時刻を記録する"""
+        conn = self._connect()
+        cursor = conn.execute(
+            "UPDATE clips SET x_requested_at = ? WHERE id = ? AND is_deleted = 0",
+            (datetime.now(timezone.utc).isoformat(), clip_id)
         )
         conn.commit()
         conn.close()

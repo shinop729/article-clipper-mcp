@@ -46,6 +46,7 @@ URL入力
 | `/api/clips/{id}` | GET | 詳細 |
 | `/api/clips/{id}/translate` | POST | 日本語翻訳 |
 | `/api/clips/{id}/resummarize` | POST | 要約再生成 |
+| `/api/clips/{id}/x-request` | POST | X投稿の生成を knowledge-hub へ依頼（後述） |
 | `/api/search` | GET | FTS5検索（`?q=&limit=`） |
 | `/health` | GET | ヘルスチェック |
 | `/sse` | SSE | MCP接続（Claude Code用） |
@@ -71,9 +72,25 @@ fly deploy
 | `GROK_API_KEY` | - | Grok (xAI) APIキー（X投稿取得・記事フォールバック） |
 | `GROK_MODEL` | - | Grokモデル（デフォルト: `grok-4-fast`） |
 | `SLACK_WEBHOOK_URL` | - | Slack通知用Webhook URL |
+| `DISCORD_ARTICLE_SOURCE_WEBHOOK_URL` | - | X投稿の生成依頼を投げるDiscord Webhook（後述） |
 | `DATA_DIR` | - | SQLiteデータディレクトリ（Fly.io: `/data`） |
 
 Fly.ioへのシークレット設定: `fly secrets set GROK_API_KEY=xai-...`
+
+## X投稿の生成依頼（`/api/clips/{id}/x-request`）
+
+iOSアプリの詳細画面「X投稿を作る」から呼ぶ。DiscordのArticle Sourcesチャンネルへ
+`clip:<id> <url>` を投稿するだけで、記事の生成・承認・投稿は knowledge-hub 側の
+`x-article-source` ジョブ（2分間隔）が担当する。
+
+**本文はDiscordに送らない。** knowledge-hub が `clip:<id>` を見て `/api/clips/{id}` から
+完全な本文を取る。X長文記事やペイウォール記事のように、向こうのサーバーからは取得できない
+本文を渡せるのがこの経路の目的。
+
+- Webhookは**knowledge-hubの通知用とは別に作る**。向こうはWebhook IDの完全一致でのみ
+  自動投稿を受け付ける（自分の通知を読み直す無限ループの防止）
+- 本文が200字未満・取得中のクリップは送らずに理由を返す（向こうで材料不足として却下されるため）
+- 同一クリップの再依頼は10分間吸収する（連打対策。二重投稿の防止本体は knowledge-hub 側）
 
 ## ローカル開発
 

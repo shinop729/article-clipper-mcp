@@ -8,6 +8,7 @@ Article Clipper MCP Server
     /api/clip    POST: 記事クリップ
     /api/clips   GET: クリップ一覧
     /api/clips/{id}  GET: クリップ詳細
+    /api/clips/{id}/x-request POST: X投稿の生成をknowledge-hubへ依頼（Discord経由）
     /api/search  GET: FTS5全文検索
     /health      GET: ヘルスチェック
 
@@ -29,6 +30,7 @@ MCP Tools:
     GROK_API_KEY      Grok (xAI) APIキー（X投稿取得・記事フォールバック）
     GROK_MODEL        Grokモデル（デフォルト: grok-4-fast）
     SLACK_WEBHOOK_URL Slack通知用Webhook URL
+    DISCORD_ARTICLE_SOURCE_WEBHOOK_URL  X投稿の生成依頼を投げるDiscord Webhook
     DATA_DIR          SQLiteデータディレクトリ
 """
 
@@ -37,6 +39,7 @@ import contextlib
 import json
 import logging
 import os
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -61,10 +64,11 @@ from .clipper import (
     generate_clip_id,
 )
 from .slack_notify import send_to_slack
+from .discord_notify import request_x_post
 from .config import (
     get_data_dir, get_api_key, get_gemini_key,
     get_slack_webhook, get_summary_model, get_grok_api_key, get_grok_model,
-    CATEGORIES,
+    get_x_request_webhook, CATEGORIES,
 )
 from .grok_client import extract_x_post as grok_extract_x_post
 from .grok_client import extract_article_fallback as grok_extract_article
@@ -83,6 +87,7 @@ gemini_key = get_gemini_key()
 gemini_client = genai.Client(api_key=gemini_key) if gemini_key else None
 
 slack_webhook = get_slack_webhook()
+x_request_webhook = get_x_request_webhook()
 summary_model = get_summary_model()
 
 grok_api_key = get_grok_api_key()
@@ -644,6 +649,73 @@ async def api_slack_send(request: Request):
         return JSONResponse(status_code=500, content={"status": "error", "message": "Slack送信に失敗しました"})
 
 
+# X投稿の生成に必要な最低本文量。knowledge-hub の SOURCE_MIN_CONTENT_CHARS と同じ値で、
+# これ未満だと向こうが「材料不足」として却下する。手前で弾いて理由をアプリに返す。
+X_REQUEST_MIN_CONTENT_CHARS = 200
+# 連打の抑止。Discord側のポーリングが2分間隔なので、これだけ空ければ結果が出ている
+X_REQUEST_COOLDOWN_MINUTES = 10
+
+
+async def api_request_x_post(request: Request):
+    """POST /api/clips/{clip_id}/x-request — このクリップでX投稿を作るよう依頼する
+
+    DiscordのArticle Sourcesチャンネルへ `clip:<id> <url>` を投げるだけ。生成・承認・投稿は
+    knowledge-hub 側（x-article-source ジョブ）が担当し、結果はDiscordにプレビューとして出る。
+    """
+    clip_id = request.path_params["clip_id"]
+
+    clip = db.get_clip(clip_id)
+    if not clip:
+        return JSONResponse(status_code=404, content={
+            "status": "not_found", "message": f"クリップが見つかりません: {clip_id}"})
+
+    if not x_request_webhook:
+        return JSONResponse(status_code=500, content={
+            "status": "error",
+            "message": "DISCORD_ARTICLE_SOURCE_WEBHOOK_URL が設定されていません"})
+
+    # 本文が無いまま依頼しても向こうで材料不足として却下される。理由が分かるうちに返す
+    processing_status = clip.get("processing_status", "ready")
+    if processing_status == "pending":
+        return JSONResponse(status_code=409, content={
+            "status": "processing", "message": "本文の取得中です。少し待ってから再実行してください"})
+    content = (clip.get("content_md") or "").strip()
+    if len(content) < X_REQUEST_MIN_CONTENT_CHARS:
+        return JSONResponse(status_code=400, content={
+            "status": "no_content",
+            "message": f"本文が{len(content)}字しかないため投稿を作れません"})
+
+    # 連打の抑止。厳密な二重投稿の防止は knowledge-hub 側の処理済みURL台帳が担うので、
+    # ここは「押したのに何も起きない」と思って連打された分を吸収するだけでよい
+    requested_at = clip.get("x_requested_at")
+    if requested_at:
+        try:
+            elapsed = datetime.now(timezone.utc) - datetime.fromisoformat(requested_at)
+            if elapsed < timedelta(minutes=X_REQUEST_COOLDOWN_MINUTES):
+                return JSONResponse(content={
+                    "status": "already_requested",
+                    "requested_at": requested_at,
+                    "message": "依頼済みです。Discordのプレビューを確認してください"})
+        except ValueError:
+            pass  # 壊れた値は無視して再依頼を許す
+
+    sent = await request_x_post(
+        webhook_url=x_request_webhook,
+        clip_id=clip_id,
+        url=clip.get("url") or "",
+        title=clip.get("title"),
+    )
+    if not sent:
+        return JSONResponse(status_code=500, content={
+            "status": "error", "message": "Discordへの送信に失敗しました"})
+
+    db.mark_x_requested(clip_id)
+    return JSONResponse(content={
+        "status": "queued",
+        "clip_id": clip_id,
+        "message": "Discordに依頼しました。数分後にプレビューが届きます"})
+
+
 async def health_check(request: Request):
     """GET /health"""
     stats = db.get_stats()
@@ -703,6 +775,8 @@ inner_app = Starlette(
         Route('/api/slack/send', api_slack_send, methods=['POST']),
         Route('/api/clips/{clip_id}/resummarize', api_resummarize, methods=['POST']),
         Route('/api/clips/{clip_id}/translate', api_translate, methods=['POST']),
+        # {clip_id:path} が全部拾うので、個別アクションは必ずその手前に置く
+        Route('/api/clips/{clip_id}/x-request', api_request_x_post, methods=['POST']),
         Route('/api/clips/{clip_id:path}', api_get_clip),
         Route('/api/search', api_search),
         Mount('/web', app=StaticFiles(directory=str(web_dir), html=True), name='web'),
