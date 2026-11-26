@@ -55,6 +55,35 @@ class ExtractTweetTests(unittest.TestCase):
         self.assertEqual(result["author"], "tester")
 
 
+class _HtmlResp(_FakeResp):
+    def __init__(self, p_inner):
+        self._p = p_inner
+
+    def json(self):
+        return {"author_name": "tester",
+                "html": f'<blockquote><p lang="zxx">{self._p}</p>&mdash; tester</blockquote>'}
+
+
+class LinkOnlyGuardTests(unittest.TestCase):
+    def _run(self, p_inner):
+        with mock.patch.object(clipper.httpx, "get", return_value=_HtmlResp(p_inner)):
+            return extract_tweet("https://x.com/tester/status/123")
+
+    def test_x_article_link_only_is_rejected(self):
+        # 実例: X Article 投稿は oEmbed 本文が t.co リンクだけになる
+        self.assertIsNone(self._run(
+            '<a href="https://t.co/Rf8zmm0bjY">https://t.co/Rf8zmm0bjY</a>'))
+
+    def test_image_link_only_is_rejected(self):
+        self.assertIsNone(self._run(
+            '<a href="https://t.co/abc">https://t.co/abc</a> <a href="https://t.co/x">pic.x.com/xyz</a>'))
+
+    def test_text_with_link_is_kept(self):
+        result = self._run('新しい記事を書きました <a href="https://t.co/abc">https://t.co/abc</a>')
+        self.assertIsNotNone(result)
+        self.assertIn("新しい記事を書きました", result["content_md"])
+
+
 class FetchArticleSourceUrlTests(unittest.TestCase):
     def test_oembed_fallback_receives_original_url(self):
         import src.server as srv

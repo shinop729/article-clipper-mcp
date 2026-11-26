@@ -107,6 +107,9 @@ _X_HANDLE_STATUS_RE = re.compile(
 
 OEMBED_ENDPOINT = "https://publish.x.com/oembed"
 
+# oEmbed 本文中のリンク（t.co 等の URL と pic.twitter.com / pic.x.com の画像リンク）
+_LINK_ONLY_RE = re.compile(r'https?://\S+|\bpic\.(?:twitter|x)\.com/\S+', re.IGNORECASE)
+
 
 def _to_oembed_url(url: str) -> str:
     """oEmbed に渡すURLを作る。
@@ -162,6 +165,12 @@ def extract_tweet(url: str) -> dict | None:
             return None
 
         content_md = "\n\n".join(content_parts)
+
+        # X Article（長文記事）やリンクだけの投稿は oEmbed の本文が t.co リンクのみになる。
+        # これを ready で保存すると重複判定で再取得もできなくなるため、取得失敗として扱う。
+        if not _LINK_ONLY_RE.sub("", content_md).strip():
+            logger.warning(f"oEmbed returned link-only content (X Article?) for: {url}")
+            return None
         author_name = data.get("author_name", "")
 
         result = {
