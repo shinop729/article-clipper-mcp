@@ -99,20 +99,48 @@ def normalize_x_url(url: str) -> str:
     return f"https://x.com/i/web/status/{m.group(1)}"
 
 
+# ハンドル入りのステータスURL（/i/web/status/ は除外）
+_X_HANDLE_STATUS_RE = re.compile(
+    r'^https?://(?:www\.|mobile\.)?(?:x|twitter)\.com/([A-Za-z0-9_]{1,15})/status/(\d+)',
+    re.IGNORECASE,
+)
+
+OEMBED_ENDPOINT = "https://publish.x.com/oembed"
+
+
+def _to_oembed_url(url: str) -> str:
+    """oEmbed に渡すURLを作る。
+
+    oEmbed は `https://x.com/i/web/status/<id>` 形式を解決できないため、
+    ハンドル入りURLなら `https://twitter.com/<handle>/status/<id>` に整形する
+    （クエリ・フラグメントも落とす）。ハンドルが無い場合はそのまま返す。
+    """
+    m = _X_HANDLE_STATUS_RE.match(url)
+    if m and m.group(1).lower() != "i":
+        return f"https://twitter.com/{m.group(1)}/status/{m.group(2)}"
+    return url
+
+
 def extract_tweet(url: str) -> dict | None:
     """
     oEmbed APIでツイートテキストを取得する。
+
+    Args:
+        url: ハンドル入りの投稿URL（例: https://x.com/<handle>/status/<id>）。
+            正規化済みの /i/web/status/<id> 形式は oEmbed で解決できない。
 
     Returns:
         extract_article() と同じdict形式。失敗時は None。
     """
     try:
-        # x.com → twitter.com に変換（oEmbed互換性）
-        oembed_url = url.replace("x.com/", "twitter.com/")
+        oembed_url = _to_oembed_url(url)
+        # publish.twitter.com は publish.x.com へ301するようになったため、
+        # 直接 publish.x.com を叩きつつ、将来の移転に備えてリダイレクトも追う。
         resp = httpx.get(
-            "https://publish.twitter.com/oembed",
+            OEMBED_ENDPOINT,
             params={"url": oembed_url},
             timeout=15.0,
+            follow_redirects=True,
         )
         if resp.status_code != 200:
             logger.warning(f"oEmbed failed ({resp.status_code}) for: {url}")

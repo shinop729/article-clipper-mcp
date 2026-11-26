@@ -117,10 +117,14 @@ async def _fetch_article(
     url: str,
     content: str | None = None,
     title: str | None = None,
+    source_url: str | None = None,
 ) -> dict | None:
     """URLから記事本文を取得する（content指定時はそれを採用）。
 
     同期・非同期両パスで共有するため、clip_url 本体から分離した。
+
+    source_url は正規化前の元URL。X投稿の oEmbed フォールバックは
+    正規化後の /i/web/status/<id> を解決できないため、ハンドル入りの元URLを使う。
     """
     if content:
         return {
@@ -139,7 +143,7 @@ async def _fetch_article(
         if not article:
             # extract_tweet は oEmbed への同期 HTTP 呼び出しを含むため、
             # イベントループを塞がないようスレッドへ逃がす。
-            article = await asyncio.to_thread(extract_tweet, url)
+            article = await asyncio.to_thread(extract_tweet, source_url or url)
     else:
         # trafilatura/urllib3 は同期ブロッキング。async create_task で背景実行しても
         # そのままではイベントループを占有して他リクエスト（202応答含む）を詰まらせる。
@@ -188,6 +192,7 @@ async def _process_clip_in_background(
     content: str | None,
     title: str | None,
     summary: str | None,
+    source_url: str | None = None,
 ) -> None:
     """非同期ジョブ: fetch → summary → pending行を ready に更新。
 
@@ -195,7 +200,7 @@ async def _process_clip_in_background(
     （create_task の戻り値は誰も await しない）。
     """
     try:
-        article = await _fetch_article(url, content, title)
+        article = await _fetch_article(url, content, title, source_url=source_url)
         if not article:
             db.mark_clip_failed(clip_id, f"記事の取得に失敗しました: {url}")
             return
@@ -247,6 +252,7 @@ async def clip_url(
     """
     # X投稿URLを正規化（x.com/twitter.com/mobile.* の表記揺れと
     # クエリパラメータを吸収してstatus IDで重複判定できるようにする）
+    source_url = url
     url = normalize_x_url(url)
 
     # URL重複チェック
@@ -264,7 +270,7 @@ async def clip_url(
             "message": "この記事は既にクリップ済みです",
         }
 
-    article = await _fetch_article(url, content, title)
+    article = await _fetch_article(url, content, title, source_url=source_url)
     if not article:
         return {"status": "error", "message": f"記事の取得に失敗しました: {url}"}
 
@@ -476,6 +482,7 @@ async def api_clip(request: Request):
             content=body.get("content"),
             title=body.get("title"),
             summary=body.get("summary"),
+            source_url=url,
         ))
 
     return JSONResponse(status_code=202, content={

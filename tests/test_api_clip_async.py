@@ -35,7 +35,7 @@ def test_async_new_url_returns_202_accepted(client, monkeypatch):
     import src.server as srv
 
     # fetch/summary をモックして即完了にする（非同期処理の実行を許可）
-    async def fake_fetch(url, content=None, title=None):
+    async def fake_fetch(url, content=None, title=None, source_url=None):
         return {
             "title": "mocked title",
             "author": None, "date": None, "site_name": None,
@@ -89,7 +89,7 @@ def test_sync_path_unchanged_without_prefer(client, monkeypatch):
     """AC7: Prefer ヘッダなしは従来通り同期で clipped を返す"""
     import src.server as srv
 
-    async def fake_fetch(url, content=None, title=None):
+    async def fake_fetch(url, content=None, title=None, source_url=None):
         return {
             "title": "sync title",
             "author": None, "date": None, "site_name": None,
@@ -127,7 +127,7 @@ def test_get_clip_does_not_expose_processing_error(client, monkeypatch):
     import src.server as srv
 
     # このテストでは fetch を失敗させて failed に遷移させる
-    async def fake_fetch(url, content=None, title=None):
+    async def fake_fetch(url, content=None, title=None, source_url=None):
         return None  # 取得失敗
 
     monkeypatch.setattr(srv, "_fetch_article", fake_fetch)
